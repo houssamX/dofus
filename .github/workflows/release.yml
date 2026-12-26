@@ -51,7 +51,7 @@ jobs:
           if ($process.ExitCode -ne 0) {
             $log = Join-Path $env:LOCALAPPDATA 'Dofuloy/crash.log'
             if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 70 }
-            throw "Executable or Chasse check failed: $($process.ExitCode)"
+            throw "Executable verification failed: $($process.ExitCode)"
           }
           Copy-Item -LiteralPath $exe -Destination "Dofuloy-${{ steps.app_version.outputs.version }}.exe"
       - name: Publish GitHub Release

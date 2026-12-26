@@ -1,5 +1,6 @@
 """Guest panel that runs the image-based dungeon cycle locally."""
 import ipaddress
+from contextlib import nullcontext
 import os
 import queue
 import secrets
@@ -12,6 +13,7 @@ from urllib.request import Request, ProxyHandler, build_opener
 import win32gui
 import win32process
 
+from auto_end_round import agent
 from . import cycle, ui
 from .protocol import HTTP_PORT, open_envelope, sign_envelope
 
@@ -37,6 +39,9 @@ class GuestApp:
         self.local_only = local_only
         self.events = queue.Queue()
         self.stop = threading.Event()
+        self.auto_turn = tk.BooleanVar(master=root, value=False)
+        self.turn_enabled = threading.Event()
+        self.turn_status = tk.StringVar(master=root)
         self.connection = None
         self.last_command = None
         self.pending_poll = False
@@ -76,8 +81,24 @@ class GuestApp:
         ui.label(panel, textvariable=self.status, wraplength=620).grid(
             row=3, column=0, columnspan=2, sticky="w",
         )
+        turns = tk.Frame(panel, bg=ui.PANEL)
+        turns.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.turn_toggle = tk.Checkbutton(
+            turns, text="Auto End Round", variable=self.auto_turn, command=self._toggle_turn,
+            bg=ui.PANEL, fg=ui.GREEN, activebackground=ui.PANEL, activeforeground=ui.GREEN,
+            selectcolor=ui.BACKGROUND, highlightthickness=0, font=("Segoe UI", 10, "bold"))
+        self.turn_toggle.pack(side="left")
+        ui.label(turns, textvariable=self.turn_status, wraplength=440).pack(side="left", padx=10)
         self.poll_at = 0
         self.timer = self.root.after(100, self._tick)
+
+    def _toggle_turn(self):
+        if self.auto_turn.get():
+            self.turn_enabled.set()
+            self.turn_status.set("Uses the Skip game window. Refocuses Dofus for F1.")
+        else:
+            self.turn_enabled.clear()
+            self.turn_status.set("")
 
     def _set_status(self, status):
         self.run_status = status
@@ -151,8 +172,38 @@ class GuestApp:
         self._set_status("Stopping…" if self.worker else "Disarmed. Arm the game window to run again.")
 
     def _run(self, hwnd, templates):
+        watcher = None
+        last_status = None
+
+        def on_frame(window, box, rgb, *, background=False):
+            nonlocal watcher, last_status
+            if not self.turn_enabled.is_set():
+                last_status = None
+                return False
+            try:
+                if watcher is None:
+                    watcher = agent.window_watcher(window)
+
+                def can_act():
+                    cycle.check()
+                    return self.turn_enabled.is_set() and window == hwnd and agent.is_game(window)
+
+                _, status, pressed, refocused = watcher.process(
+                    window, box, rgb, nullcontext(), can_act, background=background)
+                acted = pressed or refocused
+            except InterruptedError:
+                raise
+            except Exception as error:
+                acted, status = False, f"End-turn check failed: {error}"
+            if status != last_status:
+                self.events.put(("turn", status))
+                last_status = status
+            return acted
+
         try:
-            cycle.run(hwnd, templates, self.stop, lambda message: self.events.put(("step", message)))
+            cycle.run(hwnd, templates, self.stop, lambda message: self.events.put(("step", message)),
+                      on_frame=on_frame, turn_enabled=self.turn_enabled)
+            self.events.put(("done", "Cycle finished."))
         except InterruptedError:
             self.events.put(("done", "Stopped. Arm the game window to run again."))
         except Exception as error:
@@ -174,7 +225,11 @@ class GuestApp:
         if event == "step":
             if not self.stop.is_set():
                 self._set_status(value)
+        elif event == "turn":
+            if self.turn_enabled.is_set() and not self.stop.is_set():
+                self.turn_status.set(value)
         elif event == "done":
+            self.turn_status.set("Enabled for the next cycle." if self.turn_enabled.is_set() else "")
             self.worker = None
             self._set_status(value)
         elif event == "network_error":

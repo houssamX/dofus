@@ -20,7 +20,7 @@
 | :--- | :--- |
 | [**Chasse**](#chasse) | Finds treasure hunt clues, searches for Phorreurs, confirms map arrival, and detects white, yellow, and blue flags across UI scales. |
 | [**Claim All Zaaps**](#claim-all-zaaps) | Follows a 29-stop Zaap route and saves progress so you can resume from the first unchecked stop. |
-| [**Auto End Round**](#auto-end-round) | Presses `F1` when the end-turn button turns green, with an optional fallback click. Works locally or over LAN. |
+| [**Auto End Round**](#auto-end-round) | Presses `F1` when the end-turn button turns green, with one automatic keyboard retry. Works locally or over LAN. |
 | [**Skip Enutrosor**](#skip-enutrosor) | Closes fight results, exits the dungeon, and re-enters through the door and entry NPC using a key. Runs on one PC or on paired LAN guests. |
 | **In-app updates** | Offers an optional update when a newer Windows executable is published on GitHub. |
 
@@ -65,12 +65,14 @@ If you're moving from an older ZIP build, run the single-file release from the o
 - **One PC** — Open **LOCAL**, choose the game screen, and press **Start**.
 - **Over LAN** — Connect each **GUEST** to **HOST**, then start monitoring from **HOST**.
 
-Keep Dofus in focus and bind **F1** to end the turn. If several Dofus windows share a screen, use **Select button area** to choose the one to monitor. If the button stays green for 1.5 seconds after **F1**, the optional fallback verifies it, clicks once, and restores the cursor. Clear **Click once if still green after F1** to use the keyboard only.
+Bind **F1** to end the turn. Choose **Game screen** and keep the game restored. If several Dofus windows share that screen, focus the one to monitor. When the button turns green after Alt+Tab, Dofuloy requests focus and checks the button again before pressing **F1**. If it stays green, Dofuloy retries once after 350 ms. Windows may require you to return to the game manually.
 
 ### Skip Enutrosor
 
 - **One PC** — Open **HOST**, click **Start on this PC (5 s)**, and switch to Dofus within five seconds.
 - **Over LAN** — Connect each **GUEST** with the Host IP and pairing token. On each guest, choose **Arm game window** and switch to Dofus within five seconds. Start the cycle for ready guests from **HOST**.
+
+Enable **Auto End Round** on the same panel to end turns automatically during the cycle. It uses the same game window as Skip, independent of the standalone screen setting.
 
 The cycle closes fight results, selects `Sortir`, finds the door and entry NPC, hands over the key, and selects `Oui` if prompted. Keep Dofus open and restore the window if capture pauses. Press **F12** to stop the cycle on that PC.
 

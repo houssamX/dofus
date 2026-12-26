@@ -662,7 +662,9 @@ def _verify_compiled_build(crash_log):
         for name in required:
             if not (ROOT / name).is_file():
                 raise FileNotFoundError(name)
+        from auto_end_round.agent import AgentApp
         from chasse.app import App
+        from skip_enutrosor.guest import GuestApp
         from skip_enutrosor.cycle import load_templates
 
         load_templates()
@@ -681,6 +683,16 @@ def _verify_compiled_build(crash_log):
                 raise errors[0][1]
             if not chasse.capture_button.winfo_viewable():
                 raise RuntimeError("Chasse did not render its capture controls.")
+            end_round = AgentApp(root=root, host=tk.Frame(root), local_mode=True)
+            try:
+                skip = GuestApp(root, tk.Frame(root), local_only=True)
+                try:
+                    if not end_round.monitor_menu["values"] or not skip.turn_toggle.winfo_exists():
+                        raise RuntimeError("Auto End Round or Skip controls are missing.")
+                finally:
+                    skip.close()
+            finally:
+                end_round.close()
         finally:
             root.destroy()
     except (Exception, SystemExit):

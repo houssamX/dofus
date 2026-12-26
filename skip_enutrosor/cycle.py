@@ -12,7 +12,7 @@ from chasse.interaction import curved_path
 
 import win32con
 import win32gui
-import win32ui
+from auto_end_round.window_capture import BackgroundUnavailable, capture_background
 try:
     import cv2, numpy as np
     from PIL import ImageGrab
@@ -24,8 +24,6 @@ u = C.windll.user32
 u.GetForegroundWindow.restype = W.HWND
 u.IsWindow.argtypes = [W.HWND]
 u.IsWindow.restype = W.BOOL
-u.PrintWindow.argtypes = [W.HWND, W.HDC, W.UINT]
-u.PrintWindow.restype = W.BOOL
 u.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
 u.GetCursorPos.argtypes = [C.POINTER(W.POINT)]
 u.SetCursorPos.argtypes = [C.c_int, C.c_int]
@@ -83,49 +81,13 @@ class PointerBusy(Exception):
     """A drag or movement interrupted the approach. Reacquire before clicking."""
 
 
-class BackgroundUnavailable(Exception):
-    """Windows could not supply a usable frame of the selected window."""
-
-
 def require_foreground():
     check()
     if u.GetForegroundWindow() != GAME:
         raise FocusLost
 
 
-def capture_background(width, height):
-    if win32gui.IsIconic(GAME):
-        raise BackgroundUnavailable
-    window_dc = win32gui.GetWindowDC(GAME)
-    if not window_dc:
-        raise BackgroundUnavailable
-    source = memory = bitmap = old_bitmap = None
-    try:
-        source = win32ui.CreateDCFromHandle(window_dc)
-        memory = source.CreateCompatibleDC()
-        bitmap = win32ui.CreateBitmap()
-        bitmap.CreateCompatibleBitmap(source, width, height)
-        old_bitmap = memory.SelectObject(bitmap)
-        if not u.PrintWindow(GAME, memory.GetSafeHdc(), 2):
-            raise BackgroundUnavailable
-        pixels = np.frombuffer(bitmap.GetBitmapBits(True), dtype=np.uint8)
-        if pixels.size != width * height * 4:
-            raise BackgroundUnavailable
-        frame = cv2.cvtColor(pixels.reshape(height, width, 4), cv2.COLOR_BGRA2GRAY)
-        if frame.max() - frame.min() < 5:
-            raise BackgroundUnavailable
-        return frame
-    finally:
-        if memory is not None:
-            if old_bitmap is not None:
-                memory.SelectObject(old_bitmap)
-            memory.DeleteDC()
-        if bitmap is not None and bitmap.GetHandle():
-            win32gui.DeleteObject(bitmap.GetHandle())
-        win32gui.ReleaseDC(GAME, window_dc)
-
-
-def screenshot():
+def screenshot(on_frame=None):
     check()
     r = W.RECT()
     if not u.GetWindowRect(GAME, C.byref(r)):
@@ -137,14 +99,28 @@ def screenshot():
         image = ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom), all_screens=True)
         check()
         if u.GetForegroundWindow() == GAME:
-            frame = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2GRAY)
+            rgb = np.array(image)
+            if on_frame is not None and on_frame(GAME, (r.left, r.top, r.right, r.bottom), rgb):
+                # An end-turn action invalidates any pending dungeon target.
+                raise SceneChanged
+            frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
             return frame, (r.left, r.top)
     try:
-        frame = capture_background(width, height)
-    except win32ui.error as error:
-        raise BackgroundUnavailable from error
+        rgb = capture_background(GAME, width, height)
+    except BackgroundUnavailable:
+        # A game on another monitor can still be visible if PrintWindow fails.
+        # Only the turn watcher may use this frame, with a window ownership check.
+        if on_frame and not win32gui.IsIconic(GAME):
+            box = (r.left, r.top, r.right, r.bottom)
+            visible = np.asarray(ImageGrab.grab(bbox=box, all_screens=True).convert("RGB"))
+            check()
+            if on_frame(GAME, box, visible):
+                raise SceneChanged
+        raise
     check()
-    return frame, (r.left, r.top)
+    if on_frame and on_frame(GAME, (r.left, r.top, r.right, r.bottom), rgb, background=True):
+        raise SceneChanged
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (r.left, r.top)
 
 
 # Search a small preview first. Only a candidate verified at native resolution
@@ -435,12 +411,14 @@ def _patterns(templates, name, kind):
     return (base,) if alt is None else (base, alt)
 
 
-def _locate_original(frame, pattern):
+def _locate_original(frame, pattern, checkpoint=None):
     """The standalone script matches full templates at native resolution."""
     hits = []
     h, w = pattern.shape
     for scale in (0.65, 0.75, 0.85, 0.95, 1.00, 1.05, 1.15, 1.25, 1.35, 1.45, 1.55):
         check()
+        if checkpoint:
+            checkpoint()
         sw, sh = round(w * scale), round(h * scale)
         if sw < 8 or sh < 8 or sw > frame.shape[1] or sh > frame.shape[0]:
             continue
@@ -462,11 +440,11 @@ def _locate_original(frame, pattern):
     return bx, by, bw, bh
 
 
-def _recognize_original(name, frame, origin, templates):
-    context = _locate_original(frame, templates[name, "context"])
+def _recognize_original(name, frame, origin, templates, checkpoint=None):
+    context = _locate_original(frame, templates[name, "context"], checkpoint)
     if context is None:
         return None
-    target = _locate_original(frame, templates[name, "target"])
+    target = _locate_original(frame, templates[name, "target"], checkpoint)
     if target is None:
         return None
     return name, absolute(context, origin), absolute(target, origin)
@@ -548,10 +526,12 @@ def near(a, b):
     )
 
 
-def scan(frame, origin, templates, entering, *, full_search=False):
+def scan(frame, origin, templates, entering, *, full_search=False, checkpoint=None):
     """Select one foreground action, including a direct start on the entry map."""
     preview = _preview(frame)
     for name in POPUPS:
+        if checkpoint:
+            checkpoint()
         if (name, "context") not in templates:
             continue
         popup = _popup(name, frame, origin, templates, preview)
@@ -567,6 +547,8 @@ def scan(frame, origin, templates, entering, *, full_search=False):
         # switches phases even if the previous action was never observed.
         actions = (*EXIT_ACTIONS, *ENTRY_ACTIONS)
     for name in actions:
+        if checkpoint:
+            checkpoint()
         if name in DIALOGS:
             event = _dialog(name, frame, origin, templates, rows)
             if not event and name == "sortir":
@@ -577,7 +559,7 @@ def scan(frame, origin, templates, entering, *, full_search=False):
                     target = locate(frame, templates[name, "target"], preview=preview)
                     if target:
                         return name, absolute(context, origin), absolute(target, origin)
-                    return _recognize_original(name, frame, origin, templates) if full_search else None
+                    return _recognize_original(name, frame, origin, templates, checkpoint) if full_search else None
         else:
             event = recognize(name, frame, origin, templates, preview=preview, full_search=False)
         if event:
@@ -585,7 +567,7 @@ def scan(frame, origin, templates, entering, *, full_search=False):
     # Keep the standalone matcher for difficult frames, off the common path.
     if full_search and not entering:
         for name in EXIT_ACTIONS:
-            event = _recognize_original(name, frame, origin, templates)
+            event = _recognize_original(name, frame, origin, templates, checkpoint)
             if event:
                 return event
     return None
@@ -693,7 +675,16 @@ def move_cursor(tx, ty, *, correction=False):
 
 u.mouse_event.argtypes = [W.DWORD, W.DWORD, W.DWORD, W.DWORD, C.c_size_t]
 
-def _watch(templates, log):
+def _watch(templates, log, on_frame=None, turn_enabled=None):
+    # Long multi-scale dungeon scans can take seconds. Sample fresh game
+    # frames between matches on the same thread, never during a mouse action.
+    def checkpoint():
+        nonlocal next_turn_check
+        if turn_enabled.is_set() and time.monotonic() >= next_turn_check:
+            screenshot(on_frame)
+            next_turn_check = time.monotonic() + 0.12
+
+    poll_turn = checkpoint if turn_enabled is not None and on_frame else None
     entering = False
     previous = last_click = None
     retry_at = next_full_search = 0.0
@@ -702,7 +693,8 @@ def _watch(templates, log):
     while True:
         check()
         try:
-            frame, origin = screenshot()
+            enabled = on_frame and (turn_enabled is None or turn_enabled.is_set())
+            frame, origin = screenshot(on_frame) if enabled else screenshot()
             if capture_blocked:
                 log("Dofus capture restored. Checking the game screen again.")
                 capture_blocked = False
@@ -713,7 +705,9 @@ def _watch(templates, log):
             else:
                 now = time.monotonic()
                 full_search = now >= next_full_search
-                event = scan(frame, origin, templates, entering, full_search=full_search)
+                next_turn_check = now + 0.12
+                event = scan(frame, origin, templates, entering, full_search=full_search,
+                             checkpoint=poll_turn)
                 if full_search:
                     next_full_search = time.monotonic() + 2.0
                 previous = event
@@ -753,13 +747,13 @@ def _watch(templates, log):
             time.sleep(POLL_INTERVAL)
 
 
-def run(window, templates, stop, log):
+def run(window, templates, stop, log, *, on_frame=None, turn_enabled=None):
     global GAME, STOP
     if not RUN_LOCK.acquire(blocking=False):
         raise RuntimeError("A cycle is already running on this PC")
     GAME, STOP = window, stop
     try:
-        _watch(templates, log)
+        _watch(templates, log, on_frame, turn_enabled)
     finally:
         GAME, STOP = None, None
         RUN_LOCK.release()
